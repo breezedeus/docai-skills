@@ -28,18 +28,35 @@ arXiv 特殊处理：
 
 import sys
 import argparse
+import json
 import logging
 from pathlib import Path
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
-from bs4 import BeautifulSoup
-from markdownify import markdownify as md
 import tempfile
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
 import os
+
+
+# The skill is commonly launched as ``python3 convert.py`` by an external
+# agent.  Bootstrap before importing third-party packages so that a system
+# interpreter can hand off to the project's uv/virtualenv runtime first.
+if __name__ == "__main__":
+    from runtime import ensure_runtime
+
+    try:
+        ensure_runtime(__file__, sys.argv[1:])
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(2)
+
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from bs4 import BeautifulSoup
+from markdownify import markdownify as md
+
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +67,7 @@ class WebToMarkdown:
     # 超时常量（秒）
     TIMEOUT_HEAD = 3
     TIMEOUT_JINA = 8
+    TIMEOUT_X_ARTICLE = 12
     TIMEOUT_FIRECRAWL = 10
     TIMEOUT_REQUESTS = 15
     TIMEOUT_PLAYWRIGHT = 15000  # 毫秒
@@ -113,8 +131,14 @@ class WebToMarkdown:
                 return result
             return self._python_convert(url, pure_text)
 
-        # 推特 X.com 特殊处理：如果URL是twitter/x.com，转换为fxtwitter/fixupx以获取元数据渲染的内容
+        # X Article 优先读取结构化正文，避免 FixupX 丢失正文内嵌图片。
         if self._is_twitter(url):
+            if not use_python:
+                article_result = self._try_x_article_api(url, pure_text)
+                if article_result:
+                    return article_result
+
+            # 普通帖子或 Article API 不可用时，回退到代理页面。
             url = self._convert_twitter_to_proxy(url)
 
         # 强制 Python 模式
@@ -166,12 +190,24 @@ class WebToMarkdown:
 
         用法: https://r.jina.ai/https://www.breezedeus.com/article/ai-agent-context-engineering
         """
-        jina_base_urls = ["https://r.jinaai.cn", "https://r.jina.ai"]
+        # 先走当前官方 Reader 入口，失败后保留兼容性备用入口。显式声明
+        # Markdown 和图片保留，避免依赖服务端默认值变化；图片汇总也便于
+        # 诊断页面中漏掉的图片。
+        jina_base_urls = ["https://r.jina.ai", "https://r.jinaai.cn"]
+        jina_headers = {
+            "X-Respond-With": "markdown",
+            "X-Retain-Images": "all",
+            "X-With-Images-Summary": "all",
+        }
         try:
             for jina_base_url in jina_base_urls:
                 jina_url = f"{jina_base_url}/{url}"
                 try:
-                    response = self.session.get(jina_url, timeout=self.TIMEOUT_JINA)
+                    response = self.session.get(
+                        jina_url,
+                        headers=jina_headers,
+                        timeout=self.TIMEOUT_JINA,
+                    )
                     response.raise_for_status()
 
                     content = response.text
@@ -185,6 +221,243 @@ class WebToMarkdown:
         except Exception as e:
             logger.warning("Jina Reader 失败: %s", e)
         return None
+
+    def _try_x_article_api(self, url, pure_text):
+        """从 X Article 的结构化数据恢复正文和内嵌图片。
+
+        FixupX/fxtwitter 页面通常能拿到文章文字和封面，但可能丢失 X
+        Article 内容中的 DraftTweetImage 原子块。FxTwitter API 会同时返回
+        content.blocks 和 media_entities，因此可以按原始 block 顺序还原图片。
+        """
+        status_id = self._extract_twitter_status_id(url)
+        if not status_id:
+            return None
+
+        endpoint = f"https://api.fxtwitter.com/status/{status_id}"
+        try:
+            response = self.session.get(
+                endpoint,
+                headers={"Accept": "application/json"},
+                timeout=self.TIMEOUT_X_ARTICLE,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except Exception as e:
+            logger.warning("X Article API 失败: %s", e)
+            return None
+
+        tweet = payload.get("tweet") if isinstance(payload, dict) else None
+        if not isinstance(tweet, dict):
+            return None
+
+        article = tweet.get("article")
+        if not isinstance(article, dict):
+            return None
+
+        markdown = self._render_x_article(article, tweet, source_url=url)
+        if not markdown or len(markdown.strip()) < 50:
+            return None
+
+        if pure_text:
+            return self._markdown_to_plain_text(markdown)
+        return markdown
+
+    def _render_x_article(self, article, tweet, source_url=None):
+        """将 X Article API 响应转换成 Markdown。"""
+        title = str(article.get("title") or "").strip()
+        parts = []
+        if title:
+            parts.append(f"# {title}")
+
+        cover_url = self._x_media_url(article.get("cover_media"))
+        if cover_url:
+            parts.append(f"![Article cover image]({cover_url})")
+
+        content = article.get("content") or {}
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except (TypeError, ValueError):
+                content = {}
+        if not isinstance(content, dict):
+            content = {}
+
+        entity_map = self._x_entity_map(content.get("entityMap"))
+        media_map = {}
+        media_entities = (
+            article.get("media_entities") or tweet.get("media_entities") or []
+        )
+        for media in media_entities:
+            if not isinstance(media, dict):
+                continue
+            media_id = media.get("media_id")
+            media_url = self._x_media_url(media)
+            if media_id is not None and media_url:
+                media_map[str(media_id)] = media_url
+
+        image_index = 0
+        for block in content.get("blocks") or []:
+            if not isinstance(block, dict):
+                continue
+
+            block_type = str(block.get("type") or "unstyled")
+            if block_type == "atomic":
+                entity = self._x_block_entity(block, entity_map)
+                entity_value = entity.get("value", entity)
+                if not isinstance(entity_value, dict):
+                    continue
+                entity_type = str(entity_value.get("type") or "").upper()
+                if entity_type == "DIVIDER":
+                    parts.append("---")
+                    continue
+
+                data = entity_value.get("data") or {}
+                for media_item in data.get("mediaItems") or []:
+                    if not isinstance(media_item, dict):
+                        continue
+                    media_id = media_item.get("mediaId") or media_item.get("media_id")
+                    media_url = media_map.get(str(media_id))
+                    if not media_url:
+                        continue
+                    image_index += 1
+                    parts.append(f"![正文插图 {image_index}]({media_url})")
+                continue
+
+            text = self._render_x_article_text(block, entity_map)
+            if not text:
+                continue
+
+            prefix = {
+                "header-one": "# ",
+                "header-two": "## ",
+                "header-three": "### ",
+                "header-four": "#### ",
+                "blockquote": "> ",
+                "unordered-list-item": "- ",
+                "ordered-list-item": "1. ",
+            }.get(block_type, "")
+            if block_type == "code-block":
+                text = f"    {text}"
+            else:
+                text = f"{prefix}{text}"
+            parts.append(text)
+
+        if source_url:
+            logger.info("X Article 已恢复结构化正文: %s", source_url)
+        return self._clean_jina_markdown("\n\n".join(parts))
+
+    def _x_entity_map(self, raw_entity_map):
+        """兼容 Draft.js entityMap 的列表和字典两种形态。"""
+        if isinstance(raw_entity_map, dict):
+            return {str(key): value for key, value in raw_entity_map.items()}
+
+        entity_map = {}
+        for item in raw_entity_map or []:
+            if not isinstance(item, dict) or "key" not in item:
+                continue
+            entity_map[str(item["key"])] = item.get("value") or {}
+        return entity_map
+
+    def _x_block_entity(self, block, entity_map):
+        """取出 block 的第一个 Draft.js entity。"""
+        for entity_range in block.get("entityRanges") or []:
+            if not isinstance(entity_range, dict):
+                continue
+            key = entity_range.get("key")
+            entity = entity_map.get(str(key))
+            if isinstance(entity, dict):
+                return entity
+        return {}
+
+    def _x_media_url(self, media):
+        """提取 X 媒体的原图 URL。"""
+        if not isinstance(media, dict):
+            return None
+        media_info = media.get("media_info") or media.get("mediaInfo") or {}
+        if isinstance(media_info, dict):
+            url = media_info.get("original_img_url") or media_info.get("originalImgUrl")
+            if isinstance(url, str) and url.strip():
+                return url.strip()
+        for key in ("url", "original_img_url", "originalImgUrl"):
+            value = media.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    def _render_x_article_text(self, block, entity_map):
+        """渲染 Draft.js 文本，并保留链接、粗体和斜体。"""
+        # Draft.js 常在段落末尾保留换行，并可能把该换行包含在样式范围内；
+        # 去掉它可以避免生成孤立的 Markdown `**` / `*` 行。
+        text = str(block.get("text") or "").rstrip("\r\n")
+        if not text:
+            return ""
+
+        ranges = []
+        for entity_range in block.get("entityRanges") or []:
+            if not isinstance(entity_range, dict):
+                continue
+            try:
+                start = int(entity_range.get("offset", 0))
+                end = start + int(entity_range.get("length", 0))
+            except (TypeError, ValueError):
+                continue
+            if end > start:
+                ranges.append((start, end, "entity", str(entity_range.get("key"))))
+
+        for style_range in block.get("inlineStyleRanges") or []:
+            if not isinstance(style_range, dict):
+                continue
+            try:
+                start = int(style_range.get("offset", 0))
+                end = start + int(style_range.get("length", 0))
+            except (TypeError, ValueError):
+                continue
+            if end > start:
+                ranges.append((start, end, "style", style_range.get("style")))
+
+        boundaries = {0, len(text)}
+        for start, end, _, _ in ranges:
+            boundaries.add(max(0, min(len(text), start)))
+            boundaries.add(max(0, min(len(text), end)))
+        boundaries = sorted(boundaries)
+
+        rendered = []
+        for start, end in zip(boundaries, boundaries[1:]):
+            chunk = text[start:end]
+            if not chunk:
+                continue
+
+            link_url = None
+            styles = set()
+            for range_start, range_end, range_kind, value in ranges:
+                if range_start <= start and end <= range_end:
+                    if range_kind == "style":
+                        styles.add(str(value).upper())
+                    else:
+                        entity = entity_map.get(str(value), {})
+                        entity_data = (
+                            entity.get("data") if isinstance(entity, dict) else {}
+                        )
+                        if isinstance(entity_data, dict):
+                            candidate = entity_data.get("url")
+                            if isinstance(candidate, str) and candidate.strip():
+                                link_url = candidate.strip()
+
+            if link_url:
+                chunk = f"[{chunk}]({link_url})"
+            if "BOLD" in styles:
+                chunk = f"**{chunk}**"
+            if "ITALIC" in styles:
+                chunk = f"*{chunk}*"
+            rendered.append(chunk)
+
+        return "".join(rendered)
+
+    def _extract_twitter_status_id(self, url):
+        """从 X/Twitter 帖子 URL 提取 status ID。"""
+        path = urlparse(url).path
+        match = re.search(r"/status/(\d+)(?:/|$)", path)
+        return match.group(1) if match else None
 
     def _try_firecrawl(self, url, pure_text):
         """尝试使用 Firecrawl API"""

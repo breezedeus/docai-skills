@@ -1,5 +1,11 @@
 # 更新日志
 
+## 2026-07-25 - v1.4.1: 自动 Python 运行时发现
+
+- 新增 docai-web2md 的运行时 bootstrap，自动探测项目虚拟环境、uv、Poetry、Pipenv 和 pyenv。
+- 依赖缺失时不再直接因 `ModuleNotFoundError` 退出，并提供系统 Python 回退安装提示。
+- 完善 uv 缓存权限异常时的临时缓存重试。
+
 ## 2026-04-04 - v1.4.0: web2summary 架构重构
 
 ### docai-web2summary 重构为纯 Skill 模式

@@ -148,63 +148,22 @@ deactivate
 
 ## 📋 与 Claude Code Skill 的集成
 
-### 问题：Claude Code 调用 Skill 时使用什么环境？
+外部 agent 可能用系统 `python3` 直接调用 skill。当前入口已在
+`skills/docai-web2md/tools/runtime.py` 中实现自动运行时发现：
 
-**当前情况：**
-- Claude Code 调用 Skill 时，使用的是**系统 Python 环境**
-- 不会自动使用 `.venv` 或 `uv run`
+1. 检查当前 Python 是否已有核心依赖。
+2. 复用 `.venv`、`venv`、`env` 或激活的 Conda/virtualenv。
+3. 使用 `uv run --project <项目根目录>` 创建或同步项目环境。
+4. 探测 Poetry、Pipenv、pyenv 返回的解释器。
+5. 最后输出系统 Python 的手动安装命令。
 
-### 解决方案
-
-#### 方案 A: 全局安装依赖（简单，但影响全局）
+因此不再需要把依赖默认安装到系统 Python。直接执行：
 
 ```bash
-# 使用 uv 安装到系统（不推荐，但最简单）
-uv pip install requests beautifulsoup4 markdownify pymupdf --system
+python3 skills/docai-web2md/tools/convert.py https://example.com
 ```
 
-#### 方案 B: 修改 Skill 脚本，自动使用 uv 环境（推荐）
-
-在 `tools/convert.py` 开头添加：
-
-```python
-#!/usr/bin/env python3
-"""
-Web to Markdown Converter
-使用 uv 环境运行，确保依赖隔离
-"""
-
-import sys
-import os
-import subprocess
-
-def ensure_uv_environment():
-    """确保在 uv 虚拟环境中运行"""
-    try:
-        import requests
-        return
-    except ImportError:
-        # 尝试使用 uv run 重新执行
-        script_path = os.path.abspath(__file__)
-        uv_cmd = ["uv", "run", "python", script_path] + sys.argv[1:]
-        try:
-            subprocess.run(uv_cmd, check=True)
-            sys.exit(0)
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            print("错误: 缺少依赖包")
-            print("请运行: uv sync")
-            sys.exit(1)
-
-# 检查环境
-ensure_uv_environment()
-
-# 正常导入和执行
-import requests
-from bs4 import BeautifulSoup
-# ... 其余代码
-```
-
-#### 方案 C: 创建包装脚本（最灵活）
+#### 可选：创建包装脚本
 
 创建 `run-with-uv.sh`：
 
@@ -336,14 +295,11 @@ git add uv.lock pyproject.toml
 ### 对于 Claude Code Skill 集成
 
 ```bash
-# 方案 1: 安装到系统（一次性）
-uv pip install --system requests beautifulsoup4 markdownify pymupdf
+# 直接调用，入口会自动选择可用的 Python 环境
+python3 skills/docai-web2md/tools/convert.py URL
 
-# 方案 2: 使用包装脚本（推荐）
-# 创建 ~/.claude/skills/docai-web2md/run.sh
-#!/bin/bash
-cd /path/to/docai-skills
-uv run python tools/convert.py "$@"
+# 或显式使用项目 uv 环境
+uv run python skills/docai-web2md/tools/convert.py URL
 ```
 
 ## 📝 总结
@@ -367,5 +323,5 @@ uv run python skills/docai-web2md/tools/convert.py URL
 ```
 
 **对于 Claude Code Skill：**
-- 优先使用 `uv pip install --system` 安装依赖
-- 或创建包装脚本自动使用 uv 环境
+- 优先直接调用 skill 入口，让 `runtime.py` 自动选择环境
+- 需要可控、可复现的开发环境时，显式使用 `uv run`
