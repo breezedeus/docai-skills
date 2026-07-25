@@ -11,6 +11,45 @@ sys.path.insert(
     0, str(Path(__file__).parent.parent / "skills" / "docai-web2md" / "tools")
 )
 from convert import WebToMarkdown  # noqa: E402
+import runtime  # noqa: E402
+
+
+class TestRuntimeBootstrap:
+    """测试 CLI 在缺少第三方依赖时的运行时发现逻辑。"""
+
+    def test_standard_library_is_available_in_current_interpreter(self):
+        assert runtime.modules_available(modules=("json",))
+
+    def test_find_project_root(self):
+        script = (
+            Path(__file__).parent.parent
+            / "skills"
+            / "docai-web2md"
+            / "tools"
+            / "convert.py"
+        )
+        assert (
+            runtime.find_project_root(script) == Path(__file__).parent.parent.resolve()
+        )
+
+    @patch.object(runtime, "local_python_candidates", return_value=[Path("/tmp/python")])
+    @patch.object(runtime, "modules_available", side_effect=[False, True])
+    @patch.object(runtime, "_run_with_python", return_value=7)
+    def test_reexecutes_into_verified_virtualenv(
+        self, run_python, _available, _candidates
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            runtime.ensure_runtime("/tmp/convert.py", argv=("https://example.com",))
+
+        assert exc_info.value.code == 7
+        run_python.assert_called_once()
+
+    def test_missing_dependency_message_contains_recovery_commands(self):
+        message = runtime._missing_dependency_message(
+            ("requests", "bs4"), Path("/tmp/docai-skills"), "uv failed"
+        )
+        assert "uv run --project /tmp/docai-skills" in message
+        assert "python3 -m pip install requests beautifulsoup4" in message
 
 
 class TestArxivURLs:
@@ -99,7 +138,7 @@ class TestCleanJinaMarkdown:
 class TestTryJinaReader:
     """测试 Jina Reader 调用顺序"""
 
-    def test_prefers_r_jinaai_cn(self):
+    def test_uses_official_endpoint_and_retains_images(self):
         converter = WebToMarkdown()
         response = MagicMock()
         response.raise_for_status.return_value = None
@@ -115,12 +154,16 @@ class TestTryJinaReader:
         assert (
             converter.session.get.call_args_list[0]
             .args[0]
-            .startswith("https://r.jinaai.cn/")
+            .startswith("https://r.jina.ai/")
         )
+        headers = converter.session.get.call_args_list[0].kwargs["headers"]
+        assert headers["X-Respond-With"] == "markdown"
+        assert headers["X-Retain-Images"] == "all"
+        assert headers["X-With-Images-Summary"] == "all"
 
-    def test_falls_back_to_r_jina_ai(self):
+    def test_falls_back_to_r_jinaai_cn(self):
         converter = WebToMarkdown()
-        preferred_error = Exception("preferred endpoint unavailable")
+        first_error = Exception("endpoint unavailable")
         response = MagicMock()
         response.raise_for_status.return_value = None
         response.text = (
@@ -128,20 +171,147 @@ class TestTryJinaReader:
             "This response body is intentionally long enough to pass the current check."
         )
 
-        converter.session.get = MagicMock(side_effect=[preferred_error, response])
+        converter.session.get = MagicMock(side_effect=[first_error, response])
 
         result = converter._try_jina_reader("https://example.com/article", False)
 
         assert result.startswith("# result from fallback endpoint")
+        assert converter.session.get.call_count == 2
         assert (
             converter.session.get.call_args_list[0]
             .args[0]
-            .startswith("https://r.jinaai.cn/")
+            .startswith("https://r.jina.ai/")
         )
         assert (
             converter.session.get.call_args_list[1]
             .args[0]
-            .startswith("https://r.jina.ai/")
+            .startswith("https://r.jinaai.cn/")
+        )
+        assert (
+            converter.session.get.call_args_list[1].kwargs["headers"]["X-Retain-Images"]
+            == "all"
+        )
+
+
+class TestXArticle:
+    """测试 X Article 结构化正文和图片恢复"""
+
+    def test_extracts_status_id(self):
+        converter = WebToMarkdown()
+        assert (
+            converter._extract_twitter_status_id(
+                "https://x.com/mem0ai/status/2079585032587694582?s=46"
+            )
+            == "2079585032587694582"
+        )
+
+    def test_renders_inline_images_in_block_order(self):
+        converter = WebToMarkdown()
+        response = MagicMock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "tweet": {
+                "article": {
+                    "title": "The State of Agent Wikis",
+                    "cover_media": {
+                        "media_info": {
+                            "original_img_url": "https://pbs.twimg.com/cover.jpg"
+                        }
+                    },
+                    "content": {
+                        "blocks": [
+                            {
+                                "type": "header-two",
+                                "text": "The idea",
+                                "entityRanges": [],
+                                "inlineStyleRanges": [],
+                            },
+                            {
+                                "type": "unstyled",
+                                "text": "Read the source.",
+                                "entityRanges": [],
+                                "inlineStyleRanges": [],
+                            },
+                            {
+                                "type": "atomic",
+                                "text": " ",
+                                "entityRanges": [{"key": 1, "length": 1, "offset": 0}],
+                            },
+                            {
+                                "type": "unstyled",
+                                "text": "Read the linked source.",
+                                "entityRanges": [{"key": 2, "length": 19, "offset": 9}],
+                                "inlineStyleRanges": [],
+                            },
+                            {
+                                "type": "atomic",
+                                "text": " ",
+                                "entityRanges": [{"key": 3, "length": 1, "offset": 0}],
+                            },
+                        ],
+                        "entityMap": [
+                            {
+                                "key": 1,
+                                "value": {
+                                    "type": "MEDIA",
+                                    "data": {"mediaItems": [{"mediaId": "101"}]},
+                                },
+                            },
+                            {
+                                "key": 2,
+                                "value": {
+                                    "type": "LINK",
+                                    "data": {"url": "https://example.com/source"},
+                                },
+                            },
+                            {
+                                "key": 3,
+                                "value": {
+                                    "type": "MEDIA",
+                                    "data": {"mediaItems": [{"mediaId": "102"}]},
+                                },
+                            },
+                        ],
+                    },
+                },
+                "media_entities": [
+                    {
+                        "media_id": "101",
+                        "media_info": {
+                            "original_img_url": "https://pbs.twimg.com/inline-1.jpg"
+                        },
+                    },
+                    {
+                        "media_id": "102",
+                        "media_info": {
+                            "original_img_url": "https://pbs.twimg.com/inline-2.jpg"
+                        },
+                    },
+                ],
+            }
+        }
+        converter.session.get = MagicMock(return_value=response)
+
+        result = converter._try_x_article_api(
+            "https://x.com/mem0ai/status/123456789", False
+        )
+
+        assert "# The State of Agent Wikis" in result
+        assert "![Article cover image](https://pbs.twimg.com/cover.jpg)" in result
+        assert "![正文插图 1](https://pbs.twimg.com/inline-1.jpg)" in result
+        assert "![正文插图 2](https://pbs.twimg.com/inline-2.jpg)" in result
+        assert "[linked source.](https://example.com/source)" in result
+        assert converter.session.get.call_args.args[0].endswith("/status/123456789")
+
+    def test_non_article_falls_back(self):
+        converter = WebToMarkdown()
+        response = MagicMock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {"tweet": {"text": "normal post"}}
+        converter.session.get = MagicMock(return_value=response)
+
+        assert (
+            converter._try_x_article_api("https://x.com/user/status/123", False) is None
         )
 
 

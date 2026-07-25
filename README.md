@@ -113,6 +113,10 @@ source .venv/bin/activate
 python skills/docai-web2md/tools/convert.py https://example.com
 ```
 
+直接使用 `python3 skills/docai-web2md/tools/convert.py <URL>` 时，入口会在导入
+第三方依赖前自动检查当前解释器、项目虚拟环境、uv 以及其他环境管理器；必要时
+通过 `uv run --project ...` 创建或同步隔离环境，不默认修改系统 Python。
+
 ### 使用 pip（传统方式）
 
 ```bash
@@ -134,7 +138,8 @@ python skills/docai-web2md/tools/convert.py https://example.com
 
 ```bash
 # 选项 1: 安装到系统 Python（一次性）
-uv pip install --system requests beautifulsoup4 markdownify pymupdf
+# 现在不需要把依赖安装到系统 Python；入口会自动发现项目环境
+python3 skills/docai-web2md/tools/convert.py <URL>
 
 # 选项 2: 使用 pip 安装到系统
 pip install requests beautifulsoup4 markdownify pymupdf
