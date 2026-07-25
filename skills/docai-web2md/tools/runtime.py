@@ -20,6 +20,14 @@ from typing import Iterable, Sequence
 
 BOOTSTRAP_ENV = "DOCAI_WEB2MD_BOOTSTRAPPED"
 CORE_MODULES = ("requests", "bs4", "markdownify")
+UV_PACKAGES = (
+    "requests",
+    "beautifulsoup4",
+    "markdownify",
+    "pymupdf",
+    "playwright",
+    "wespy",
+)
 CHECK_MODULES_CODE = (
     "import importlib.util, sys; "
     "sys.exit(0 if all(importlib.util.find_spec(name) is not None "
@@ -147,7 +155,8 @@ def manager_python_candidates(project_root: Path | None) -> list[Path]:
 
 def _uv_preflight(
     uv: str,
-    project_root: Path,
+    project_root: Path | None,
+    working_dir: Path,
     modules: Sequence[str],
 ) -> tuple[bool, str, Path | None]:
     """Let uv create/synchronise the project environment and verify imports."""
@@ -155,11 +164,16 @@ def _uv_preflight(
     cache_candidates: tuple[Path | None, ...] = (None, _fallback_uv_cache())
     last_detail = ""
     for cache_dir in cache_candidates:
+        if project_root:
+            environment_args = ["--project", str(project_root)]
+        else:
+            environment_args = [
+                argument for package in UV_PACKAGES for argument in ("--with", package)
+            ]
         command = [
             uv,
             "run",
-            "--project",
-            str(project_root),
+            *environment_args,
             "python",
             "-c",
             CHECK_MODULES_CODE,
@@ -171,7 +185,7 @@ def _uv_preflight(
         try:
             result = subprocess.run(
                 command,
-                cwd=project_root,
+                cwd=working_dir,
                 env=environment,
                 capture_output=True,
                 text=True,
@@ -198,19 +212,27 @@ def _fallback_uv_cache() -> Path:
 
 def _run_with_uv(
     uv: str,
-    project_root: Path,
+    project_root: Path | None,
     script_path: Path,
     argv: Sequence[str],
     cache_dir: Path | None = None,
 ) -> int:
     """Run the CLI in the uv-managed project environment."""
 
-    command = [uv, "run", "--project", str(project_root), "python", str(script_path), *argv]
+    if project_root:
+        environment_args = ["--project", str(project_root)]
+        working_dir = project_root
+    else:
+        environment_args = [
+            argument for package in UV_PACKAGES for argument in ("--with", package)
+        ]
+        working_dir = script_path.parent
+    command = [uv, "run", *environment_args, "python", str(script_path), *argv]
     environment = os.environ.copy()
     environment[BOOTSTRAP_ENV] = "1"
     if cache_dir:
         environment["UV_CACHE_DIR"] = str(cache_dir)
-    result = subprocess.run(command, cwd=project_root, env=environment, check=False)
+    result = subprocess.run(command, cwd=working_dir, env=environment, check=False)
     return result.returncode
 
 
@@ -251,7 +273,11 @@ def _missing_dependency_message(
     lines.extend(
         [
             "可手动修复:",
-            f"  uv run --project {project_root or Path.cwd()} python {Path(__file__).resolve().parent / 'convert.py'} <URL>",
+            (
+                f"  uv run --project {project_root} python {Path(__file__).resolve().parent / 'convert.py'} <URL>"
+                if project_root
+                else f"  uv run --with requests --with beautifulsoup4 --with markdownify python {Path(__file__).resolve().parent / 'convert.py'} <URL>"
+            ),
             f"  python3 -m pip install {packages}",
         ]
     )
@@ -294,8 +320,10 @@ def ensure_runtime(
 
     uv_error = None
     uv = shutil.which("uv")
-    if uv and project_root and (project_root / "pyproject.toml").is_file():
-        ready, detail, cache_dir = _uv_preflight(uv, project_root, module_names)
+    if uv:
+        ready, detail, cache_dir = _uv_preflight(
+            uv, project_root, script.parent, module_names
+        )
         if ready:
             raise SystemExit(_run_with_uv(uv, project_root, script, arguments, cache_dir))
         uv_error = detail or "uv 未能创建或同步环境"
