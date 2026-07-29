@@ -32,7 +32,9 @@ class TestRuntimeBootstrap:
             runtime.find_project_root(script) == Path(__file__).parent.parent.resolve()
         )
 
-    @patch.object(runtime, "local_python_candidates", return_value=[Path("/tmp/python")])
+    @patch.object(
+        runtime, "local_python_candidates", return_value=[Path("/tmp/python")]
+    )
     @patch.object(runtime, "modules_available", side_effect=[False, True])
     @patch.object(runtime, "_run_with_python", return_value=7)
     def test_reexecutes_into_verified_virtualenv(
@@ -302,6 +304,78 @@ class TestXArticle:
         assert "![正文插图 2](https://pbs.twimg.com/inline-2.jpg)" in result
         assert "[linked source.](https://example.com/source)" in result
         assert converter.session.get.call_args.args[0].endswith("/status/123456789")
+
+    def test_preserves_markdown_entities_as_code_blocks(self):
+        converter = WebToMarkdown()
+        response = MagicMock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "tweet": {
+                "article": {
+                    "title": "Code sample",
+                    "content": {
+                        "blocks": [
+                            {
+                                "type": "unstyled",
+                                "text": "The implementation:",
+                                "entityRanges": [],
+                                "inlineStyleRanges": [],
+                            },
+                            {
+                                "type": "atomic",
+                                "text": " ",
+                                "entityRanges": [{"key": 4, "length": 1, "offset": 0}],
+                            },
+                        ],
+                        "entityMap": [
+                            {
+                                "key": 4,
+                                "value": {
+                                    "type": "MARKDOWN",
+                                    "data": {
+                                        "markdown": (
+                                            "```python\n"
+                                            "x = self.transformer.wte(idx)\n"
+                                            "return x\n"
+                                            "```"
+                                        )
+                                    },
+                                    "mutability": "Mutable",
+                                },
+                            }
+                        ],
+                    },
+                }
+            }
+        }
+        converter.session.get = MagicMock(return_value=response)
+
+        result = converter._try_x_article_api(
+            "https://x.com/user/status/123456789", False
+        )
+
+        assert "```python\nx = self.transformer.wte(idx)\nreturn x\n```" in result
+
+    def test_renders_multiline_draftjs_code_blocks(self):
+        converter = WebToMarkdown()
+        article = {
+            "title": "Code sample",
+            "content": {
+                "blocks": [
+                    {
+                        "type": "code-block",
+                        "text": "first_line()\nsecond_line()",
+                        "entityRanges": [],
+                        "inlineStyleRanges": [],
+                    }
+                ],
+                "entityMap": [],
+            },
+        }
+
+        result = converter._render_x_article(article, {})
+
+        assert "    first_line()\n    second_line()" in result
 
     def test_non_article_falls_back(self):
         converter = WebToMarkdown()

@@ -37,7 +37,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
 import os
 
-
 # The skill is commonly launched as ``python3 convert.py`` by an external
 # agent.  Bootstrap before importing third-party packages so that a system
 # interpreter can hand off to the project's uv/virtualenv runtime first.
@@ -56,7 +55,6 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
 from markdownify import markdownify as md
-
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +310,17 @@ class WebToMarkdown:
                     continue
 
                 data = entity_value.get("data") or {}
+                if entity_type == "MARKDOWN":
+                    # X Article stores fenced code snippets as atomic blocks
+                    # whose entity type is MARKDOWN, rather than Draft.js
+                    # blocks with type=code-block. Preserve the payload
+                    # verbatim so code, formulas, and any declared language
+                    # survive the conversion.
+                    markdown_text = data.get("markdown")
+                    if isinstance(markdown_text, str) and markdown_text.strip():
+                        parts.append(markdown_text.strip("\r\n"))
+                    continue
+
                 for media_item in data.get("mediaItems") or []:
                     if not isinstance(media_item, dict):
                         continue
@@ -337,7 +346,11 @@ class WebToMarkdown:
                 "ordered-list-item": "1. ",
             }.get(block_type, "")
             if block_type == "code-block":
-                text = f"    {text}"
+                # Draft.js code blocks may contain embedded newlines. Indent
+                # every line so the entire block remains valid Markdown.
+                text = "\n".join(
+                    f"    {line}" if line else "    " for line in text.splitlines()
+                )
             else:
                 text = f"{prefix}{text}"
             parts.append(text)

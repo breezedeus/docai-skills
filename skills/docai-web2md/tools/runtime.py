@@ -17,7 +17,6 @@ import tempfile
 from pathlib import Path
 from typing import Iterable, Sequence
 
-
 BOOTSTRAP_ENV = "DOCAI_WEB2MD_BOOTSTRAPPED"
 CORE_MODULES = ("requests", "bs4", "markdownify")
 UV_PACKAGES = (
@@ -311,7 +310,9 @@ def ensure_runtime(
 
     project_root = find_project_root(script)
     if os.environ.get(BOOTSTRAP_ENV):
-        missing = [name for name in module_names if importlib.util.find_spec(name) is None]
+        missing = [
+            name for name in module_names if importlib.util.find_spec(name) is None
+        ]
         raise RuntimeError(_missing_dependency_message(missing, project_root, None))
 
     for candidate in local_python_candidates(project_root):
@@ -325,7 +326,9 @@ def ensure_runtime(
             uv, project_root, script.parent, module_names
         )
         if ready:
-            raise SystemExit(_run_with_uv(uv, project_root, script, arguments, cache_dir))
+            raise SystemExit(
+                _run_with_uv(uv, project_root, script, arguments, cache_dir)
+            )
         uv_error = detail or "uv 未能创建或同步环境"
 
     for candidate in manager_python_candidates(project_root):
