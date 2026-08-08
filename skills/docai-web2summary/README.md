@@ -22,7 +22,7 @@ AI 会自动：
 ## 输出格式示例
 
 ```markdown
-# **给Claude Code装个仪表盘：claude-hud插件深度评测**
+# **给 Claude Code 装上“透视镜”：claude-hud 让调试不再靠猜｜BreezeDeus**
 
 ✔ 一句话总结：一个让 Claude Code 从黑盒变透明的仪表盘插件...
 
